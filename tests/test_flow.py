@@ -13,7 +13,7 @@ from app.db.session import init_db
 from app.domain.catalog import CatalogService
 from app.domain.import_engine import ImportEngine
 from app.domain.schemas import ImportPacket
-from app.domain.taxonomy import DISH_CATEGORY_SET, coerce_category
+from app.domain.taxonomy import DISH_CATEGORY_SET, coerce_category, coerce_meal_categories
 
 
 async def run() -> None:
@@ -26,6 +26,10 @@ async def run() -> None:
 
     assert coerce_category("breakfast", DISH_CATEGORY_SET) == "breakfast"
     assert coerce_category("BREKFAST", DISH_CATEGORY_SET) == "other"
+    assert coerce_meal_categories(["main", "breakfast", "prep", "nope"]) == [
+        "breakfast",
+        "main",
+    ]
 
     packet = ImportPacket.model_validate(
         {
@@ -278,6 +282,102 @@ async def run() -> None:
     assert borscht and borscht.category == "prep" and borscht.is_prep is True
     dish_names = {d.name for d in (await catalog.list_dishes(prep=False)).items}
     assert "Борщ" not in dish_names
+
+    places = await engine.apply_packet(
+        ImportPacket.model_validate(
+            {
+                "schema_version": "1.0",
+                "idempotency_key": "test-flow-places",
+                "source": "test",
+                "actions": [
+                    {
+                        "op": "dish.upsert",
+                        "name": "Манная каша на молоке",
+                        "categories": ["main", "breakfast"],
+                    },
+                    {
+                        "op": "dish.upsert",
+                        "name": "Овсянка на воде",
+                        "categories": ["side"],
+                    },
+                ],
+            }
+        )
+    )
+    assert places.status == "applied"
+    milk = next(d for d in (await catalog.list_dishes(q="Манная")).items)
+    water = next(d for d in (await catalog.list_dishes(q="Овсянка")).items)
+    assert milk.category == "breakfast"
+    assert milk.categories == '["breakfast","main"]'
+    breakfast = {d.name for d in (await catalog.list_dishes(category="breakfast")).items}
+    mains = {d.name for d in (await catalog.list_dishes(category="main")).items}
+    sides = {d.name for d in (await catalog.list_dishes(category="side")).items}
+    assert "Манная каша на молоке" in breakfast and "Манная каша на молоке" in mains
+    assert "Манная каша на молоке" not in sides
+    assert "Овсянка на воде" in sides and "Овсянка на воде" not in breakfast
+    assert "Овсянка на воде" not in mains
+
+    kept = await engine.apply_packet(
+        ImportPacket.model_validate(
+            {
+                "schema_version": "1.0",
+                "idempotency_key": "test-flow-places-prep",
+                "source": "test",
+                "actions": [
+                    {"op": "dish.upsert", "name": "Манная каша на молоке", "is_prep": True}
+                ],
+            }
+        )
+    )
+    assert kept.status == "applied"
+    milk = await catalog.get_dish(milk.id)
+    assert milk and milk.categories == '["breakfast","main"]' and milk.is_prep is True
+    assert "Манная каша на молоке" in {
+        d.name for d in (await catalog.list_dishes(category="main")).items
+    }
+
+    from bot.handlers import _send_catalog_list, _send_dish_sections
+
+    class _State:
+        def __init__(self) -> None:
+            self.data: dict = {}
+
+        async def update_data(self, **kwargs) -> None:
+            self.data.update(kwargs)
+
+        async def get_data(self) -> dict:
+            return self.data
+
+    class _Msg:
+        def __init__(self) -> None:
+            self.sent: list[tuple[str, object]] = []
+
+        async def answer(self, text: str, reply_markup=None):
+            self.sent.append((text, reply_markup))
+            return self
+
+        async def edit_text(self, text: str, reply_markup=None):
+            self.sent.append((text, reply_markup))
+            return self
+
+    screen = _Msg()
+    await _send_dish_sections(screen, catalog, state=_State())  # type: ignore[arg-type]
+    labels = [btn.text for row in screen.sent[0][1].inline_keyboard for btn in row]  # type: ignore[attr-defined]
+    assert any(label.startswith("Завтраки ·") for label in labels)
+    assert any(label.startswith("Основные ·") for label in labels)
+    assert any(label.startswith("Гарниры ·") for label in labels)
+
+    breakfast_screen = _Msg()
+    await _send_catalog_list(
+        breakfast_screen,  # type: ignore[arg-type]
+        catalog,
+        "dish",
+        section="breakfast",
+        state=_State(),  # type: ignore[arg-type]
+    )
+    names = [btn.text for row in breakfast_screen.sent[0][1].inline_keyboard for btn in row]  # type: ignore[attr-defined]
+    assert any(name.startswith("Манная каша на молоке") for name in names)
+    assert not any(name.startswith("Овсянка") for name in names)
 
     print("test_flow OK")
 

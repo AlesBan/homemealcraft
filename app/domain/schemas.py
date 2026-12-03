@@ -66,8 +66,11 @@ class DishUpsert(NutritionMixin):
     op: Literal["dish.upsert"] = "dish.upsert"
     id: str | None = None
     name: str
+    # One meal place. Replaces the whole set. "prep" is placement, not a place.
     category: str | None = None
-    # True → show in Заготовки as well as Блюда (when category is a meal section).
+    # Full set of meal places. Replaces the previous set. A card may be in several.
+    categories: list[str] | None = None
+    # True → show in Заготовки as well as Блюда (when a meal place is set).
     is_prep: bool | None = None
     # dish = only Блюда, prep = only Заготовки, both = the same card in both lists.
     placement: Literal["dish", "prep", "both"] | None = None
@@ -82,6 +85,15 @@ class DishUpsert(NutritionMixin):
     new_version: bool = False
     result_comment: str | None = None
     clear_fields: list[str] = Field(default_factory=list)
+
+    @field_validator("categories", mode="before")
+    @classmethod
+    def categories_as_list(cls, value: Any) -> Any:
+        if value is None or value == "":
+            return None
+        if isinstance(value, str):
+            return [value]
+        return value
 
 
 class DishVersionCreate(NutritionMixin):

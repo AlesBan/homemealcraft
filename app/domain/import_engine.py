@@ -47,9 +47,13 @@ from app.domain.schemas import (
 from app.domain.taxonomy import (
     DELIVERY_CATEGORY_SET,
     DISH_CATEGORY_SET,
+    DISH_MEAL_ORDER,
     INGREDIENT_CATEGORY_SET,
     canonical_type_name,
     coerce_category,
+    coerce_meal_categories,
+    dump_meal_categories,
+    load_meal_categories,
     normalize_entity_name,
     normalize_type_name,
     suggest_category,
@@ -65,55 +69,56 @@ PREP_CATEGORY = "prep"
 
 def resolve_dish_placement(
     *,
-    category: str | None,
+    categories: list[str],
     is_prep: bool,
+    incoming_categories: list[str] | None,
+    categories_provided: bool,
     incoming_category: str | None,
     category_provided: bool,
     incoming_is_prep: bool | None,
     placement: str | None = None,
-) -> tuple[str | None, bool]:
-    """Where one recipe card is listed: dishes, preps, or both.
+) -> tuple[list[str], bool]:
+    """Meal places for one card, and whether it is also listed in Заготовки.
 
-    A meal ``category`` (anything except ``prep``) keeps the card in Блюда.
-    ``is_prep`` or ``category == prep`` puts it in Заготовки.
+    ``categories`` is the full set and replaces the previous one.
+    A single ``category`` does the same with one place. ``prep`` is not a place:
+    it only moves the card into or out of Заготовки.
     """
+    places = list(categories)
+    if categories_provided:
+        places = coerce_meal_categories(incoming_categories)
+    elif (
+        category_provided
+        and incoming_category in DISH_MEAL_ORDER
+    ):
+        places = [incoming_category]
+
     if placement == "prep":
-        return PREP_CATEGORY, True
+        return [], True
     if placement == "dish":
-        return _meal_category(category, incoming_category, category_provided), False
+        return places, False
     if placement == "both":
-        return _meal_category(category, incoming_category, category_provided), True
+        return places, True
 
     if category_provided and incoming_category == PREP_CATEGORY:
-        # Already on the menu: add to preps and leave the meal section in place.
-        if category and category != PREP_CATEGORY:
-            return category, True
-        return PREP_CATEGORY, True
-
-    if category_provided:
-        category = incoming_category
+        is_prep = True
+        if not places:
+            return [], True
 
     if incoming_is_prep is True:
         is_prep = True
     elif incoming_is_prep is False:
         is_prep = False
-        if category == PREP_CATEGORY:
-            category = None
-    elif category == PREP_CATEGORY:
-        is_prep = True
 
-    return category, bool(is_prep)
+    return places, bool(is_prep)
 
 
-def _meal_category(
-    category: str | None,
-    incoming_category: str | None,
-    category_provided: bool,
-) -> str | None:
-    if category_provided and incoming_category and incoming_category != PREP_CATEGORY:
-        return incoming_category
-    if category and category != PREP_CATEGORY:
-        return category
+def stored_category(places: list[str], is_prep: bool) -> str | None:
+    """Legacy single column: first meal place, or prep when that is the only list."""
+    if places:
+        return places[0]
+    if is_prep:
+        return PREP_CATEGORY
     return None
 
 
@@ -586,6 +591,8 @@ class ImportEngine:
             if action.category is not None
             else None
         )
+        if incoming_category == "other":
+            incoming_category = None
         payload = {
             "name": dish_name,
             "description": action.description,
@@ -610,18 +617,26 @@ class ImportEngine:
         else:
             _patch(entity, payload, action.clear_fields)
 
-        new_category, new_is_prep = resolve_dish_placement(
-            category=entity.category,
+        current_places = load_meal_categories(entity.categories, entity.category)
+        new_places, new_is_prep = resolve_dish_placement(
+            categories=current_places,
             is_prep=bool(entity.is_prep),
+            incoming_categories=action.categories,
+            categories_provided=action.categories is not None,
             incoming_category=incoming_category,
             category_provided=action.category is not None,
             incoming_is_prep=action.is_prep,
             placement=action.placement,
         )
+        new_category = stored_category(new_places, new_is_prep)
+        new_categories = dump_meal_categories(new_places)
         changed_place = (
-            entity.category != new_category or bool(entity.is_prep) != new_is_prep
+            entity.category != new_category
+            or entity.categories != new_categories
+            or bool(entity.is_prep) != new_is_prep
         )
         entity.category = new_category
+        entity.categories = new_categories
         entity.is_prep = new_is_prep
         if changed_place and not created:
             entity.updated_at = _utcnow()

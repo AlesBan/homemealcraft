@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
+
+from app.domain.taxonomy import DISH_MEAL_ORDER, load_meal_categories
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import selectinload
 
@@ -18,6 +20,21 @@ from app.db.models import (
 )
 
 PAGE_SIZE = 15
+
+
+def _meal_member(section: str):
+    """Card lists this meal place, via the JSON set or the legacy column."""
+    legacy_only = or_(
+        Dish.categories.is_(None), Dish.categories == "", Dish.categories == "[]"
+    )
+    return or_(
+        Dish.categories.contains(f'"{section}"'),
+        and_(legacy_only, Dish.category == section),
+    )
+
+
+def _has_meal_place():
+    return or_(*[_meal_member(name) for name in DISH_MEAL_ORDER])
 
 
 @dataclass
@@ -141,13 +158,19 @@ class CatalogService:
         category: str | None = None,
         exclude_category: str | None = None,
         prep: bool | None = None,
+        uncategorized: bool = False,
     ) -> PageResult:
         async with self._session_factory() as session:
             stmt = select(Dish)
             count_stmt = select(func.count()).select_from(Dish)
             if category is not None:
-                stmt = stmt.where(Dish.category == category)
-                count_stmt = count_stmt.where(Dish.category == category)
+                member = _meal_member(category)
+                stmt = stmt.where(member)
+                count_stmt = count_stmt.where(member)
+            if uncategorized:
+                missing = ~_has_meal_place()
+                stmt = stmt.where(missing)
+                count_stmt = count_stmt.where(missing)
             if exclude_category is not None:
                 filt = (Dish.category.is_(None)) | (Dish.category != exclude_category)
                 stmt = stmt.where(filt)
@@ -171,6 +194,27 @@ class CatalogService:
                 .limit(page_size)
             )
             return PageResult(list(rows), total, page, page_size, q)
+
+    async def menu_dish_counts(self) -> dict[str, int]:
+        """How many menu cards sit in each meal place. ``all`` is the card count."""
+        async with self._session_factory() as session:
+            rows = list(
+                await session.scalars(
+                    select(Dish).where(or_(Dish.category.is_(None), Dish.category != "prep"))
+                )
+            )
+        counts = {name: 0 for name in DISH_MEAL_ORDER}
+        uncategorized = 0
+        for dish in rows:
+            places = load_meal_categories(dish.categories, dish.category)
+            if not places:
+                uncategorized += 1
+                continue
+            for place in places:
+                counts[place] = counts.get(place, 0) + 1
+        counts["none"] = uncategorized
+        counts["all"] = len(rows)
+        return counts
 
     async def list_shopping(
         self,

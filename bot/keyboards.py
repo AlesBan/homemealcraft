@@ -60,6 +60,27 @@ def _clip(text: str, limit: int = 56) -> str:
     return text[: limit - 1] + "…"
 
 
+def dish_sections_keyboard(
+    items: list[tuple[str, str]],
+    *,
+    tail: list[tuple[str, str]] | None = None,
+) -> InlineKeyboardMarkup:
+    """Section buttons in two columns. ``tail`` is one full-width button per row."""
+    rows: list[list[InlineKeyboardButton]] = []
+    pair: list[InlineKeyboardButton] = []
+    for callback_data, label in items:
+        pair.append(InlineKeyboardButton(text=_clip(label), callback_data=callback_data))
+        if len(pair) == 2:
+            rows.append(pair)
+            pair = []
+    if pair:
+        rows.append(pair)
+    for callback_data, label in tail or []:
+        rows.append([InlineKeyboardButton(text=_clip(label), callback_data=callback_data)])
+    rows.append([InlineKeyboardButton(text="🔍 Поиск", callback_data="search:dish")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 def catalog_list_keyboard(
     kind: str,
     items: list[tuple[str, str]],
@@ -67,6 +88,7 @@ def catalog_list_keyboard(
     page: int = 0,
     pages: int = 1,
     query: str | None = None,
+    back: tuple[str, str] | None = None,
 ) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     for item_id, label in items:
@@ -101,6 +123,9 @@ def catalog_list_keyboard(
         rows.append(
             [InlineKeyboardButton(text="＋ Добавить", callback_data="shopadd")]
         )
+    if back is not None:
+        label, callback_data = back
+        rows.append([InlineKeyboardButton(text=label, callback_data=callback_data)])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 

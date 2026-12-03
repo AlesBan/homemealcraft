@@ -17,6 +17,7 @@ from app.domain.catalog import PAGE_SIZE, CatalogService, PageResult
 from app.domain.import_engine import ImportEngine
 from app.domain.json_extract import extract_json_object
 from app.domain.schemas import ImportPacket
+from app.domain.taxonomy import DISH_MEAL_ORDER, load_meal_categories
 from bot.filters import IsJsonPayload, IsUnknownText
 from bot.keyboards import (
     BTN_DELIVERIES,
@@ -30,6 +31,7 @@ from bot.keyboards import (
     BTN_STOCK,
     back_to_list_keyboard,
     catalog_list_keyboard,
+    dish_sections_keyboard,
     confirm_delete_version_keyboard,
     dish_card_keyboard,
     main_keyboard,
@@ -234,17 +236,25 @@ def _in_dishes(dish: Dish) -> bool:
     return (dish.category or "") != PREP_CATEGORY
 
 
+def _meal_places(dish: Dish) -> list[str]:
+    return load_meal_categories(dish.categories, dish.category)
+
+
+def _place_names(dish: Dish) -> str:
+    return " · ".join(DISH_CATEGORY_RU.get(place, place) for place in _meal_places(dish))
+
+
 def _format_dish_card(dish: Dish, version: DishVersion | None = None) -> str:
-    cat = DISH_CATEGORY_RU.get(dish.category or "", dish.category)
     in_dishes = _in_dishes(dish)
     in_preps = _in_preps(dish)
     lines = [f"<b>{dish.name}</b>"]
-    if in_dishes and in_preps:
-        lines.append("Разделы: блюда и заготовки")
-    if cat and (dish.category or "") != PREP_CATEGORY:
-        lines.append(f"Категория: {cat}")
+    places = _place_names(dish)
+    if places:
+        lines.append(places)
     elif in_preps and not in_dishes:
-        lines.append("Категория: Заготовки")
+        lines.append("Заготовка")
+    if in_dishes and in_preps:
+        lines.append("Также в заготовках")
     if dish.freezable is True:
         lines.append("Заморозка: да")
     elif dish.freezable is False:
@@ -432,13 +442,21 @@ async def _fetch_page(
     *,
     page: int = 0,
     q: str | None = None,
+    section: str | None = None,
 ) -> PageResult:
     if kind == "ing":
         return await catalog.list_ingredients(page=page, q=q)
     if kind == "prod":
         return await catalog.list_products(page=page, q=q)
     if kind == "dish":
-        return await catalog.list_dishes(page=page, q=q, prep=False)
+        meal = section if section in DISH_MEAL_ORDER else None
+        return await catalog.list_dishes(
+            page=page,
+            q=q,
+            prep=False,
+            category=meal,
+            uncategorized=section == "none",
+        )
     if kind == "prep":
         return await catalog.list_dishes(page=page, q=q, prep=True)
     if kind == "deliv":
@@ -450,18 +468,22 @@ async def _fetch_page(
     return PageResult([], 0, 0, PAGE_SIZE, q)
 
 
-def _page_buttons(kind: str, page: PageResult) -> list[tuple[str, str]]:
+def _page_buttons(
+    kind: str, page: PageResult, *, section: str | None = None
+) -> list[tuple[str, str]]:
     if kind == "ing":
         return [(i.id, i.name) for i in page.items]
     if kind == "prod":
         return [(p.id, _product_button_label(p)) for p in page.items]
     if kind == "dish":
         buttons = []
+        show_places = section in (None, "", "all")
         for dish in page.items:
-            cat = DISH_CATEGORY_RU.get(dish.category or "", dish.category)
             extra = []
-            if cat:
-                extra.append(cat)
+            if show_places:
+                places = _place_names(dish)
+                if places:
+                    extra.append(places)
             if dish.is_prep:
                 extra.append("заготовка")
             label = dish.name + (f" · {' · '.join(extra)}" if extra else "")
@@ -470,11 +492,8 @@ def _page_buttons(kind: str, page: PageResult) -> list[tuple[str, str]]:
     if kind == "prep":
         buttons = []
         for dish in page.items:
-            cat = dish.category or ""
-            if cat and cat != PREP_CATEGORY:
-                label = f"{dish.name} · {DISH_CATEGORY_RU.get(cat, cat)}"
-            else:
-                label = dish.name
+            places = _place_names(dish)
+            label = f"{dish.name} · {places}" if places else dish.name
             buttons.append((dish.id, label))
         return buttons
     if kind == "deliv":
@@ -513,6 +532,66 @@ def _empty_list_text(kind: str, query: str | None) -> str:
     return defaults.get(kind, "Пусто.")
 
 
+def _section_title(section: str | None) -> str | None:
+    if not section or section in ("all", "menu"):
+        return None
+    if section == "none":
+        return "Без раздела"
+    return DISH_CATEGORY_RU.get(section, section)
+
+
+async def _stored_dish_section(state: FSMContext | None) -> str | None:
+    if state is None:
+        return None
+    get_data = getattr(state, "get_data", None)
+    if get_data is None:
+        return None
+    data = await get_data()
+    stored = data.get("list_section") or ""
+    if stored in ("", "menu"):
+        return None
+    return stored
+
+
+async def _send_dish_sections(
+    target: Message,
+    catalog: CatalogService,
+    *,
+    edit: bool = False,
+    state: FSMContext | None = None,
+) -> None:
+    if state is not None:
+        await state.update_data(list_kind="dish", list_page=0, list_q=None, list_section="")
+    counts = await catalog.menu_dish_counts()
+    if not counts.get("all"):
+        await _edit_or_answer(
+            target,
+            _empty_list_text("dish", None),
+            markup=dish_sections_keyboard([]),
+            edit=edit,
+        )
+        return
+
+    items: list[tuple[str, str]] = []
+    for key in DISH_MEAL_ORDER:
+        count = counts.get(key, 0)
+        if not count:
+            continue
+        label = DISH_CATEGORY_RU.get(key, key)
+        items.append((f"dsec:{key}", f"{label} · {count}"))
+    tail: list[tuple[str, str]] = []
+    if counts.get("none"):
+        tail.append(("dsec:none", f"Без раздела · {counts['none']}"))
+    tail.append(("dsec:all", f"Все · {counts['all']}"))
+    text = (
+        f"<b>Блюда</b>\n{counts['all']} шт.\n"
+        "Выберите раздел. Одна карточка может быть в нескольких."
+    )
+    await _edit_or_answer(
+        target, text, markup=dish_sections_keyboard(items, tail=tail), edit=edit
+    )
+
+
 async def _send_catalog_list(
     target: Message,
     catalog: CatalogService,
@@ -522,31 +601,43 @@ async def _send_catalog_list(
     q: str | None = None,
     edit: bool = False,
     state: FSMContext | None = None,
+    section: str | None = None,
 ) -> None:
+    if kind == "dish" and section is None:
+        section = await _stored_dish_section(state)
     if state is not None:
-        await state.update_data(list_kind=kind, list_page=page, list_q=q)
+        payload: dict = {"list_kind": kind, "list_page": page, "list_q": q}
+        if kind == "dish":
+            payload["list_section"] = section or ""
+        await state.update_data(**payload)
 
-    result = await _fetch_page(catalog, kind, page=page, q=q)
+    result = await _fetch_page(catalog, kind, page=page, q=q, section=section)
+    back = ("← Разделы", "dsec:menu") if kind == "dish" else None
     if not result.items:
         text = _empty_list_text(kind, q)
-        markup = catalog_list_keyboard(kind, [], page=0, pages=1, query=q)
+        markup = catalog_list_keyboard(kind, [], page=0, pages=1, query=q, back=back)
         await _edit_or_answer(target, text, markup=markup, edit=edit)
         return
 
     subtitle = {
-        "dish": "Одно блюдо = одна карточка. Его же можно показать в заготовках.",
+        "dish": "Одна карточка может быть в нескольких разделах и в заготовках.",
         "prep": "Та же карточка, что у блюда. Одно имя может быть и там, и здесь.",
         "deliv": "Где что заказывать — ссылки и заметки.",
         "stock": "Что есть дома. «Есть» в составе блюда тоже кладёт сюда.",
     }.get(kind, "Выберите позицию:")
 
-    text = _page_header(kind, result) + "\n" + subtitle
+    text = _page_header(kind, result)
+    section_title = _section_title(section) if kind == "dish" else None
+    if section_title:
+        text = text.replace("<b>Блюда</b>", f"<b>Блюда · {section_title}</b>", 1)
+    text += "\n" + subtitle
     markup = catalog_list_keyboard(
         kind,
-        _page_buttons(kind, result),
+        _page_buttons(kind, result, section=section),
         page=result.page,
         pages=result.pages,
         query=result.query,
+        back=back,
     )
     await _edit_or_answer(target, text, markup=markup, edit=edit)
 
@@ -677,7 +768,7 @@ async def cmd_dishes(
     message: Message, catalog: CatalogService, state: FSMContext
 ) -> None:
     await state.clear()
-    await _send_catalog_list(message, catalog, "dish", state=state)
+    await _send_dish_sections(message, catalog, state=state)
 
 
 @router.message(Command("preps"), StateFilter("*"))
@@ -721,6 +812,33 @@ async def on_noop(callback: CallbackQuery) -> None:
     await callback.answer()
 
 
+@router.callback_query(F.data.startswith("dsec:"))
+async def on_dish_section(
+    callback: CallbackQuery, catalog: CatalogService, state: FSMContext
+) -> None:
+    section = (callback.data or "").split(":", 1)[1]
+    message = callback.message
+    if not isinstance(message, Message):
+        await callback.answer()
+        return
+    await callback.answer()
+    if section in ("", "menu"):
+        await _send_dish_sections(message, catalog, edit=True, state=state)
+        return
+    if section not in {*DISH_MEAL_ORDER, "all", "none"}:
+        return
+    await _send_catalog_list(
+        message,
+        catalog,
+        "dish",
+        page=0,
+        q=None,
+        edit=True,
+        state=state,
+        section=section,
+    )
+
+
 @router.callback_query(F.data.startswith("list:"))
 async def on_back_to_list(
     callback: CallbackQuery, catalog: CatalogService, state: FSMContext
@@ -734,6 +852,9 @@ async def on_back_to_list(
     data = await state.get_data()
     q = data.get("list_q") if data.get("list_kind") == kind else None
     await state.set_state(None)
+    if kind == "dish" and not (data.get("list_section") or ""):
+        await _send_dish_sections(message, catalog, edit=True, state=state)
+        return
     await _send_catalog_list(
         message, catalog, kind, page=0, q=q, edit=True, state=state
     )

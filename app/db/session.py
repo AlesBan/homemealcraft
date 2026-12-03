@@ -164,6 +164,22 @@ def _ensure_extra_columns(connection) -> None:
             connection.execute(text("ALTER TABLE stock_items ADD COLUMN expires_on DATE"))
 
 
+def _ensure_dish_categories(connection) -> None:
+    cols = _columns(connection, "dishes")
+    if not cols:
+        return
+    if "categories" not in cols:
+        connection.execute(text("ALTER TABLE dishes ADD COLUMN categories TEXT"))
+    connection.execute(
+        text(
+            "UPDATE dishes SET categories = '[\"' || lower(category) || '\"]' "
+            "WHERE (categories IS NULL OR trim(categories) = '') "
+            "AND category IS NOT NULL AND trim(category) != '' "
+            "AND lower(category) != 'prep'"
+        )
+    )
+
+
 def _ensure_dish_is_prep(connection) -> None:
     cols = _columns(connection, "dishes")
     if not cols:
@@ -208,6 +224,7 @@ def _run_schema_upgrades(connection) -> None:
         )),
         ("2026_11_22_stock_shopping_cols", lambda c: _ensure_extra_columns(c)),
         ("2026_11_27_dish_is_prep", lambda c: _ensure_dish_is_prep(c)),
+        ("2026_12_03_dish_categories", lambda c: _ensure_dish_categories(c)),
     ]
     for version, fn in steps:
         if version in applied:
