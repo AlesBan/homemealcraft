@@ -17,7 +17,7 @@ from app.domain.catalog import PAGE_SIZE, CatalogService, PageResult
 from app.domain.import_engine import ImportEngine
 from app.domain.json_extract import extract_json_object
 from app.domain.schemas import ImportPacket
-from app.domain.taxonomy import DISH_MEAL_ORDER, load_meal_categories
+from app.domain.taxonomy import DISH_MEAL_ORDER, INGREDIENT_CATEGORIES, load_meal_categories
 from bot.filters import IsJsonPayload, IsUnknownText
 from bot.keyboards import (
     BTN_DELIVERIES,
@@ -452,7 +452,13 @@ async def _fetch_page(
     if kind == "ing":
         return await catalog.list_ingredients(page=page, q=q)
     if kind == "prod":
-        return await catalog.list_products(page=page, q=q)
+        shelf = section if section and section not in ("all", "menu") else None
+        return await catalog.list_products(
+            page=page,
+            q=q,
+            category=None if section == "none" else shelf,
+            uncategorized=section == "none",
+        )
     if kind == "dish":
         meal = section if section in DISH_MEAL_ORDER else None
         return await catalog.list_dishes(
@@ -545,7 +551,15 @@ def _section_title(section: str | None) -> str | None:
     return DISH_CATEGORY_RU.get(section, section)
 
 
-async def _stored_dish_section(state: FSMContext | None) -> str | None:
+def _shelf_title(section: str | None) -> str | None:
+    if not section or section in ("all", "menu"):
+        return None
+    if section == "none":
+        return "Без полки"
+    return INGREDIENT_CATEGORY_RU.get(section, section)
+
+
+async def _stored_list_section(state: FSMContext | None) -> str | None:
     if state is None:
         return None
     get_data = getattr(state, "get_data", None)
@@ -597,6 +611,54 @@ async def _send_dish_sections(
     )
 
 
+async def _send_product_shelves(
+    target: Message,
+    catalog: CatalogService,
+    *,
+    edit: bool = False,
+    state: FSMContext | None = None,
+) -> None:
+    if state is not None:
+        await state.update_data(list_kind="prod", list_page=0, list_q=None, list_section="")
+    counts = await catalog.product_shelf_counts()
+    if not counts.get("all"):
+        await _edit_or_answer(
+            target,
+            _empty_list_text("prod", None),
+            markup=dish_sections_keyboard([], search_kind="prod"),
+            edit=edit,
+        )
+        return
+
+    items: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for key in INGREDIENT_CATEGORIES:
+        count = counts.get(key, 0)
+        if not count:
+            continue
+        seen.add(key)
+        label = INGREDIENT_CATEGORY_RU.get(key, key)
+        items.append((f"psec:{key}", f"{label} · {count}"))
+    for key, count in counts.items():
+        if key in seen or key in ("none", "all") or not count:
+            continue
+        items.append((f"psec:{key}", f"{_shelf_title(key) or key} · {count}"))
+    tail: list[tuple[str, str]] = []
+    if counts.get("none"):
+        tail.append(("psec:none", f"Без полки · {counts['none']}"))
+    tail.append(("psec:all", f"Все · {counts['all']}"))
+    text = (
+        f"<b>Продукты</b>\n{counts['all']} шт.\n"
+        "Выберите полку. Полка берётся у вида пачки."
+    )
+    await _edit_or_answer(
+        target,
+        text,
+        markup=dish_sections_keyboard(items, tail=tail, search_kind="prod"),
+        edit=edit,
+    )
+
+
 async def _send_catalog_list(
     target: Message,
     catalog: CatalogService,
@@ -608,16 +670,21 @@ async def _send_catalog_list(
     state: FSMContext | None = None,
     section: str | None = None,
 ) -> None:
-    if kind == "dish" and section is None:
-        section = await _stored_dish_section(state)
+    if kind in ("dish", "prod") and section is None:
+        section = await _stored_list_section(state)
     if state is not None:
         payload: dict = {"list_kind": kind, "list_page": page, "list_q": q}
-        if kind == "dish":
+        if kind in ("dish", "prod"):
             payload["list_section"] = section or ""
         await state.update_data(**payload)
 
     result = await _fetch_page(catalog, kind, page=page, q=q, section=section)
-    back = ("← Разделы", "dsec:menu") if kind == "dish" else None
+    if kind == "dish":
+        back = ("← Разделы", "dsec:menu")
+    elif kind == "prod":
+        back = ("← Полки", "psec:menu")
+    else:
+        back = None
     if not result.items:
         text = _empty_list_text(kind, q)
         markup = catalog_list_keyboard(kind, [], page=0, pages=1, query=q, back=back)
@@ -625,6 +692,7 @@ async def _send_catalog_list(
         return
 
     subtitle = {
+        "prod": "Конкретные пачки. Полка — категория вида.",
         "dish": "Одна карточка может быть в нескольких разделах и в заготовках.",
         "prep": "Та же карточка, что у блюда. Одно имя может быть и там, и здесь.",
         "deliv": "Где что заказывать — ссылки и заметки.",
@@ -632,9 +700,14 @@ async def _send_catalog_list(
     }.get(kind, "Выберите позицию:")
 
     text = _page_header(kind, result)
-    section_title = _section_title(section) if kind == "dish" else None
-    if section_title:
-        text = text.replace("<b>Блюда</b>", f"<b>Блюда · {section_title}</b>", 1)
+    if kind == "dish":
+        section_title = _section_title(section)
+        if section_title:
+            text = text.replace("<b>Блюда</b>", f"<b>Блюда · {section_title}</b>", 1)
+    elif kind == "prod":
+        shelf_title = _shelf_title(section)
+        if shelf_title:
+            text = text.replace("<b>Продукты</b>", f"<b>Продукты · {shelf_title}</b>", 1)
     text += "\n" + subtitle
     markup = catalog_list_keyboard(
         kind,
@@ -764,7 +837,7 @@ async def cmd_products(
     message: Message, catalog: CatalogService, state: FSMContext
 ) -> None:
     await state.clear()
-    await _send_catalog_list(message, catalog, "prod", state=state)
+    await _send_product_shelves(message, catalog, state=state)
 
 
 @router.message(Command("dishes"), StateFilter("*"))
@@ -844,6 +917,31 @@ async def on_dish_section(
     )
 
 
+@router.callback_query(F.data.startswith("psec:"))
+async def on_product_shelf(
+    callback: CallbackQuery, catalog: CatalogService, state: FSMContext
+) -> None:
+    section = (callback.data or "").split(":", 1)[1]
+    message = callback.message
+    if not isinstance(message, Message):
+        await callback.answer()
+        return
+    await callback.answer()
+    if section in ("", "menu"):
+        await _send_product_shelves(message, catalog, edit=True, state=state)
+        return
+    await _send_catalog_list(
+        message,
+        catalog,
+        "prod",
+        page=0,
+        q=None,
+        edit=True,
+        state=state,
+        section=section,
+    )
+
+
 @router.callback_query(F.data.startswith("list:"))
 async def on_back_to_list(
     callback: CallbackQuery, catalog: CatalogService, state: FSMContext
@@ -859,6 +957,9 @@ async def on_back_to_list(
     await state.set_state(None)
     if kind == "dish" and not (data.get("list_section") or ""):
         await _send_dish_sections(message, catalog, edit=True, state=state)
+        return
+    if kind == "prod" and not (data.get("list_section") or ""):
+        await _send_product_shelves(message, catalog, edit=True, state=state)
         return
     await _send_catalog_list(
         message, catalog, kind, page=0, q=q, edit=True, state=state

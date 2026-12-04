@@ -64,6 +64,7 @@ def dish_sections_keyboard(
     items: list[tuple[str, str]],
     *,
     tail: list[tuple[str, str]] | None = None,
+    search_kind: str = "dish",
 ) -> InlineKeyboardMarkup:
     """Section buttons in two columns. ``tail`` is one full-width button per row."""
     rows: list[list[InlineKeyboardButton]] = []
@@ -77,7 +78,9 @@ def dish_sections_keyboard(
         rows.append(pair)
     for callback_data, label in tail or []:
         rows.append([InlineKeyboardButton(text=_clip(label), callback_data=callback_data)])
-    rows.append([InlineKeyboardButton(text="🔍 Поиск", callback_data="search:dish")])
+    rows.append(
+        [InlineKeyboardButton(text="🔍 Поиск", callback_data=f"search:{search_kind}")]
+    )
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 

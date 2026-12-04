@@ -136,10 +136,26 @@ class CatalogService:
         page: int = 0,
         page_size: int = PAGE_SIZE,
         q: str | None = None,
+        category: str | None = None,
+        uncategorized: bool = False,
     ) -> PageResult:
         async with self._session_factory() as session:
             stmt = select(Product).options(selectinload(Product.ingredient))
             count_stmt = select(func.count()).select_from(Product)
+            shelf = Product.ingredient_id == Ingredient.id
+            if category:
+                stmt = stmt.join(Ingredient, shelf).where(Ingredient.category == category)
+                count_stmt = count_stmt.join(Ingredient, shelf).where(
+                    Ingredient.category == category
+                )
+            elif uncategorized:
+                missing = or_(
+                    Product.ingredient_id.is_(None),
+                    Ingredient.category.is_(None),
+                    Ingredient.category == "",
+                )
+                stmt = stmt.outerjoin(Ingredient, shelf).where(missing)
+                count_stmt = count_stmt.outerjoin(Ingredient, shelf).where(missing)
             if q:
                 like = f"%{q.strip()}%"
                 filt = or_(Product.name.ilike(like), Product.brand.ilike(like))
@@ -152,6 +168,29 @@ class CatalogService:
                 .limit(page_size)
             )
             return PageResult(list(rows), total, page, page_size, q)
+
+    async def product_shelf_counts(self) -> dict[str, int]:
+        """How many packs sit on each ingredient shelf. ``all`` is the pack count."""
+        async with self._session_factory() as session:
+            rows = await session.execute(
+                select(Ingredient.category, func.count(Product.id))
+                .select_from(Product)
+                .outerjoin(Ingredient, Product.ingredient_id == Ingredient.id)
+                .group_by(Ingredient.category)
+            )
+        counts: dict[str, int] = {}
+        none = 0
+        total = 0
+        for category, count in rows.all():
+            count = int(count)
+            total += count
+            if not category:
+                none += count
+            else:
+                counts[category] = counts.get(category, 0) + count
+        counts["none"] = none
+        counts["all"] = total
+        return counts
 
     async def list_dishes(
         self,
