@@ -30,6 +30,7 @@ from bot.keyboards import (
     BTN_PRODUCTS,
     BTN_SHOPPING,
     BTN_STOCK,
+    BTN_WEEK,
     back_to_list_keyboard,
     catalog_list_keyboard,
     dish_sections_keyboard,
@@ -109,6 +110,7 @@ MENU_TEXTS = {
     BTN_DELIVERIES,
     BTN_STOCK,
     BTN_SHOPPING,
+    BTN_WEEK,
 }
 
 
@@ -764,6 +766,8 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
         "JSON из DeepSeek скопируйте и вставьте сюда. "
         "Если текст разобьётся на несколько сообщений, пришлите их подряд.\n"
         "Кнопки — списки. У блюда: «Проверить состав» → покупки.\n"
+        "Неделя — три приёма в день: поставить блюдо, поправить, "
+        "посмотреть продукты и отметить «готовы».\n"
         "Правила для ИИ-агента: /rules",
         reply_markup=main_keyboard(),
     )

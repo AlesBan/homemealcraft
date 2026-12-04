@@ -10,9 +10,11 @@ from aiogram.enums import ParseMode
 from app.db.session import init_db
 from app.domain.catalog import CatalogService
 from app.domain.import_engine import ImportEngine
+from app.domain.week import WeekPlan
 from bot.config import get_settings
 from bot.fsm_storage import JsonFileStorage
 from bot.handlers import router
+from bot.week_handlers import router as week_router
 from bot.keyboards import BOT_COMMANDS
 from bot.logging_setup import setup_logging
 from bot.middlewares import (
@@ -40,6 +42,7 @@ async def main() -> None:
     session_factory = await init_db(settings.database_path)
     import_engine = ImportEngine(session_factory)
     catalog = CatalogService(session_factory)
+    week = WeekPlan(session_factory)
 
     bot = Bot(
         token=settings.telegram_bot_token,
@@ -66,6 +69,7 @@ async def main() -> None:
         data["settings"] = settings
         data["import_engine"] = import_engine
         data["catalog"] = catalog
+        data["week"] = week
         data["bot"] = bot
         return await handler(event, data)
 
@@ -74,9 +78,11 @@ async def main() -> None:
         data["settings"] = settings
         data["import_engine"] = import_engine
         data["catalog"] = catalog
+        data["week"] = week
         data["bot"] = bot
         return await handler(event, data)
 
+    dp.include_router(week_router)
     dp.include_router(router)
     await bot.set_my_commands(BOT_COMMANDS)
 

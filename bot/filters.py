@@ -13,6 +13,7 @@ from bot.keyboards import (
     BTN_PRODUCTS,
     BTN_SHOPPING,
     BTN_STOCK,
+    BTN_WEEK,
 )
 
 MENU_BUTTONS = {
@@ -25,6 +26,7 @@ MENU_BUTTONS = {
     BTN_DELIVERIES,
     BTN_STOCK,
     BTN_SHOPPING,
+    BTN_WEEK,
 }
 
 

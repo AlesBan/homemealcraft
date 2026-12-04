@@ -218,6 +218,27 @@ class StockItem(Base):
     product: Mapped[Product | None] = relationship()
 
 
+class PlanSlot(Base):
+    """One meal on the shared week. A day has at most one dish per meal."""
+
+    __tablename__ = "plan_slots"
+    __table_args__ = (UniqueConstraint("day", "meal", name="uq_plan_slot_day_meal"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    day: Mapped[date] = mapped_column(Date, nullable=False, index=True)
+    meal: Mapped[str] = mapped_column(String(16), nullable=False)
+    dish_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("dishes.id"), nullable=False, index=True
+    )
+    is_ready: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow
+    )
+
+    dish: Mapped[Dish] = relationship()
+
+
 class ImportEvent(Base):
     __tablename__ = "import_events"
 

@@ -14,6 +14,7 @@ from app.db.models import (
     DishVersion,
     DishVersionIngredient,
     Ingredient,
+    PlanSlot,
     Product,
     ShoppingItem,
     StockItem,
@@ -61,6 +62,8 @@ async def delete_dish_row(session: AsyncSession, dish: Dish) -> None:
     )
     if loaded is None:
         return
+    for slot in await session.scalars(select(PlanSlot).where(PlanSlot.dish_id == loaded.id)):
+        await session.delete(slot)
     await session.delete(loaded)
 
 

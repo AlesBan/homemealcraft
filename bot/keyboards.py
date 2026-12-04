@@ -19,6 +19,7 @@ BOT_COMMANDS = [
     BotCommand(command="deliveries", description="Доставки"),
     BotCommand(command="stock", description="Кладовая"),
     BotCommand(command="shopping", description="Покупки"),
+    BotCommand(command="week", description="Неделя"),
 ]
 
 BTN_HOME = "🏠 Главная"
@@ -29,6 +30,7 @@ BTN_PREPS = "🫙 Заготовки"
 BTN_DELIVERIES = "🛵 Доставки"
 BTN_STOCK = "🧺 Кладовая"
 BTN_SHOPPING = "🛒 Покупки"
+BTN_WEEK = "📅 Неделя"
 BTN_HELP = "❓ JSON"
 
 
@@ -36,6 +38,7 @@ def main_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text=BTN_SHOPPING)],
+            [KeyboardButton(text=BTN_WEEK)],
             [
                 KeyboardButton(text=BTN_INGREDIENTS),
                 KeyboardButton(text=BTN_PRODUCTS),
