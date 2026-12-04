@@ -162,7 +162,7 @@ def _format_product(item: Product) -> str:
         if shelf:
             lines.append(f"Полка: {shelf}")
     if item.barcode:
-        lines.append(f"Штрихкод: {item.barcode}")
+        lines.append(f"Код: {item.barcode}")
     if item.fat_percent is not None:
         lines.append(f"Жирность: {item.fat_percent:g}%")
     if item.weight_g is not None:
@@ -358,11 +358,16 @@ def _format_delivery(item: Delivery) -> str:
 
 def _format_stock(item: StockItem) -> str:
     lines = [f"<b>{item.name}</b>", "В кладовой"]
-    if item.ingredient:
-        shelf = _shelf_ru(item.ingredient.category)
-        lines.append(f"Вид: {item.ingredient.name}")
+    ingredient = item.ingredient
+    if ingredient is None and item.product and item.product.ingredient:
+        ingredient = item.product.ingredient
+    if ingredient:
+        shelf = _shelf_ru(ingredient.category)
+        lines.append(f"Вид: {ingredient.name}")
         if shelf:
             lines.append(f"Полка: {shelf}")
+    if item.product and item.product.barcode:
+        lines.append(f"Код: {item.product.barcode}")
     if item.amount is not None:
         unit = item.unit or "g"
         lines.append(f"Количество: {item.amount:g} {unit}")

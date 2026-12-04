@@ -379,6 +379,227 @@ async def run() -> None:
     assert any(name.startswith("Манная каша на молоке") for name in names)
     assert not any(name.startswith("Овсянка") for name in names)
 
+    receipt = await engine.apply_packet(
+        ImportPacket.model_validate(
+            {
+                "schema_version": "1.0",
+                "idempotency_key": "test-flow-receipt-1",
+                "source": "test",
+                "actions": [
+                    {"op": "ingredient.upsert", "name": "Макароны", "category": "grocery"},
+                    {
+                        "op": "product.upsert",
+                        "ingredient_name": "Макароны",
+                        "name": "Макаронные изделия Пастораль Пружинка 900 г",
+                        "brand": "Пастораль",
+                        "barcode": "4810066002957",
+                        "weight_g": 900,
+                    },
+                    {
+                        "op": "stock.upsert",
+                        "barcode": "4810066002957",
+                        "amount": 900,
+                        "unit": "g",
+                        "add_amount": True,
+                    },
+                    {
+                        "op": "product.upsert",
+                        "ingredient_name": "Макароны",
+                        "name": "Макаронные изделия Пастораль Рожки рифлёные 900 г",
+                        "brand": "Пастораль",
+                        "barcode": "4811281008595",
+                        "weight_g": 900,
+                    },
+                    {
+                        "op": "stock.upsert",
+                        "barcode": "4811281008595",
+                        "amount": 900,
+                        "unit": "g",
+                        "add_amount": True,
+                    },
+                    {"op": "ingredient.upsert", "name": "Банан", "category": "fruit"},
+                    {
+                        "op": "product.upsert",
+                        "ingredient_name": "Банан",
+                        "name": "Банан",
+                        "barcode": "22384200000001",
+                    },
+                    {
+                        "op": "stock.upsert",
+                        "barcode": "22384200000001",
+                        "amount": 920,
+                        "unit": "g",
+                        "add_amount": True,
+                    },
+                ],
+            }
+        )
+    )
+    assert receipt.status == "applied"
+    stock_rows = (await catalog.list_stock()).items
+    by_code = {
+        row.product.barcode: row
+        for row in stock_rows
+        if row.product is not None and row.product.barcode
+    }
+    assert by_code["4810066002957"].amount == 900
+    assert by_code["4811281008595"].amount == 900
+    assert by_code["22384200000001"].amount == 920
+    assert by_code["22384200000001"].product.weight_g is None
+    assert (
+        by_code["4810066002957"].ingredient_id
+        == by_code["4811281008595"].ingredient_id
+    )
+    assert "Пружинка" in by_code["4810066002957"].name
+    assert "Рожки" in by_code["4811281008595"].name
+
+    again = await engine.apply_packet(
+        ImportPacket.model_validate(
+            {
+                "schema_version": "1.0",
+                "idempotency_key": "test-flow-receipt-2",
+                "source": "test",
+                "actions": [
+                    {
+                        "op": "stock.upsert",
+                        "barcode": "4810066002957",
+                        "amount": 900,
+                        "unit": "g",
+                        "add_amount": True,
+                    }
+                ],
+            }
+        )
+    )
+    assert again.status == "applied"
+    stock_rows = (await catalog.list_stock()).items
+    springs = next(row for row in stock_rows if row.product and row.product.barcode == "4810066002957")
+    horns = next(row for row in stock_rows if row.product and row.product.barcode == "4811281008595")
+    assert springs.amount == 1800
+    assert horns.amount == 900
+
+    pasta = await catalog.list_dishes(q="Макароны отварные")
+    assert pasta.total == 0
+    cooked = await engine.apply_packet(
+        ImportPacket.model_validate(
+            {
+                "schema_version": "1.0",
+                "idempotency_key": "test-flow-receipt-cook",
+                "source": "test",
+                "actions": [
+                    {
+                        "op": "dish.upsert",
+                        "name": "Макароны отварные",
+                        "category": "side",
+                        "ingredients": [
+                            {"ingredient_name": "Макароны", "amount": 200, "unit": "g"},
+                        ],
+                    }
+                ],
+            }
+        )
+    )
+    assert cooked.status == "applied"
+    dish = (await catalog.list_dishes(q="Макароны отварные")).items[0]
+    stats = await catalog.deduct_dish_from_stock(dish.id)
+    assert stats["deducted"] == 1
+    stock_rows = (await catalog.list_stock()).items
+    springs = next(row for row in stock_rows if row.product and row.product.barcode == "4810066002957")
+    horns = next(row for row in stock_rows if row.product and row.product.barcode == "4811281008595")
+    assert springs.amount == 1600
+    assert horns.amount == 900
+
+    voice = await engine.apply_packet(
+        ImportPacket.model_validate(
+            {
+                "schema_version": "1.0",
+                "idempotency_key": "test-flow-flour-set",
+                "source": "test",
+                "actions": [
+                    {"op": "stock.upsert", "ingredient_name": "Мука", "amount": 80, "unit": "g"}
+                ],
+            }
+        )
+    )
+    assert voice.status == "applied"
+    flour = (await catalog.list_stock(q="Мука")).items
+    assert len(flour) == 1 and flour[0].product_id is None and flour[0].amount == 80
+    added_flour = await engine.apply_packet(
+        ImportPacket.model_validate(
+            {
+                "schema_version": "1.0",
+                "idempotency_key": "test-flow-flour-add",
+                "source": "test",
+                "actions": [
+                    {
+                        "op": "stock.upsert",
+                        "ingredient_name": "Мука",
+                        "amount": 20,
+                        "unit": "g",
+                        "add_amount": True,
+                    }
+                ],
+            }
+        )
+    )
+    assert added_flour.status == "applied"
+    flour = (await catalog.list_stock(q="Мука")).items
+    assert len(flour) == 1 and flour[0].amount == 100
+
+    from sqlalchemy import create_engine, text
+
+    from app.db.session import _ensure_stock_per_product
+
+    legacy_path = ROOT / "data" / "test_stock_migrate.sqlite"
+    if legacy_path.exists():
+        legacy_path.unlink()
+    legacy = create_engine(f"sqlite:///{legacy_path.as_posix()}")
+    with legacy.begin() as connection:
+        connection.execute(
+            text(
+                """
+                CREATE TABLE stock_items (
+                    id VARCHAR(36) PRIMARY KEY,
+                    ingredient_id VARCHAR(36) UNIQUE,
+                    name VARCHAR(255) NOT NULL,
+                    amount FLOAT,
+                    unit VARCHAR(16),
+                    is_opened BOOLEAN DEFAULT 0,
+                    expires_on DATE,
+                    comments TEXT,
+                    created_at DATETIME,
+                    updated_at DATETIME
+                )
+                """
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO stock_items (id, ingredient_id, name, amount, unit) "
+                "VALUES ('a', 'ing', 'Мука', 100, 'g')"
+            )
+        )
+        _ensure_stock_per_product(connection)
+        connection.execute(
+            text(
+                "INSERT INTO stock_items (id, ingredient_id, product_id, name, amount) "
+                "VALUES ('b', 'ing', 'p-springs', 'Пружинка', 900)"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO stock_items (id, ingredient_id, product_id, name, amount) "
+                "VALUES ('c', 'ing', 'p-horns', 'Рожки', 900)"
+            )
+        )
+        names = [
+            row[0]
+            for row in connection.execute(
+                text("SELECT name FROM stock_items WHERE ingredient_id = 'ing' ORDER BY name")
+            ).fetchall()
+        ]
+    assert names == ["Мука", "Пружинка", "Рожки"]
+
     print("test_flow OK")
 
 

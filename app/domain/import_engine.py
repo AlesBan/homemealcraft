@@ -887,20 +887,38 @@ class ImportEngine:
         await session.flush()
         return ActionResult(op=action.op, status="updated", id=entity.id, title=entity.name)
 
+    async def _product_by_barcode(
+        self, session: AsyncSession, barcode: str | None
+    ) -> Product | None:
+        if not barcode or not barcode.strip():
+            return None
+        return await session.scalar(
+            select(Product).where(Product.barcode == barcode.strip())
+        )
+
     async def _find_stock(
         self,
         session: AsyncSession,
         *,
         stock_id: str | None = None,
+        product_id: str | None = None,
         ingredient_id: str | None = None,
         ingredient_name: str | None = None,
         name: str | None = None,
     ) -> StockItem | None:
+        """Generic pantry line only. A product row is found by product_id."""
         if stock_id:
             return await session.get(StockItem, stock_id)
+        if product_id:
+            return await session.scalar(
+                select(StockItem).where(StockItem.product_id == product_id)
+            )
         if ingredient_id:
             return await session.scalar(
-                select(StockItem).where(StockItem.ingredient_id == ingredient_id)
+                select(StockItem).where(
+                    StockItem.ingredient_id == ingredient_id,
+                    StockItem.product_id.is_(None),
+                )
             )
         if ingredient_name:
             ing = await self._resolve_ingredient(
@@ -911,13 +929,19 @@ class ImportEngine:
             )
             if ing:
                 found = await session.scalar(
-                    select(StockItem).where(StockItem.ingredient_id == ing.id)
+                    select(StockItem).where(
+                        StockItem.ingredient_id == ing.id,
+                        StockItem.product_id.is_(None),
+                    )
                 )
                 if found:
                     return found
             key = normalize_entity_name(ingredient_name)
             return await session.scalar(
-                select(StockItem).where(StockItem.name.ilike(key))
+                select(StockItem).where(
+                    StockItem.name.ilike(key),
+                    StockItem.product_id.is_(None),
+                )
             )
         if name:
             key = normalize_entity_name(name)
@@ -927,15 +951,24 @@ class ImportEngine:
         return None
 
     async def _upsert_stock(self, session: AsyncSession, action: StockUpsert) -> ActionResult:
+        product = await self._product_by_barcode(session, action.barcode)
+        if action.barcode and action.barcode.strip() and product is None:
+            raise ValueError(f"продукт с кодом не найден: {action.barcode.strip()}")
+
         ingredient = await self._resolve_ingredient(
             session,
             ingredient_id=action.ingredient_id,
             ingredient_name=action.ingredient_name,
             create_if_missing=bool(action.ingredient_name),
         )
+        if ingredient is None and product and product.ingredient_id:
+            ingredient = await session.get(Ingredient, product.ingredient_id)
+
         display_name = None
         if action.name:
             display_name = normalize_entity_name(action.name)
+        elif product:
+            display_name = product.name
         elif ingredient:
             display_name = ingredient.name
         elif action.ingredient_name:
@@ -945,8 +978,9 @@ class ImportEngine:
         entity = await self._find_stock(
             session,
             stock_id=action.id,
-            ingredient_id=ingredient.id if ingredient else None,
-            name=display_name if not ingredient else None,
+            product_id=product.id if product else None,
+            ingredient_id=ingredient.id if ingredient and product is None else None,
+            name=display_name if product is None and ingredient is None else None,
         )
 
         expires = None
@@ -958,10 +992,15 @@ class ImportEngine:
             except ValueError as exc:
                 raise ValueError("expires_on must be YYYY-MM-DD") from exc
 
+        amount = action.amount
+        if action.add_amount and action.amount is not None and entity is not None:
+            amount = (entity.amount or 0) + action.amount
+
         payload = {
             "name": display_name,
             "ingredient_id": ingredient.id if ingredient else None,
-            "amount": action.amount,
+            "product_id": product.id if product else None,
+            "amount": amount,
             "unit": action.unit,
             "is_opened": action.is_opened,
             "expires_on": expires,
@@ -972,30 +1011,70 @@ class ImportEngine:
             entity = StockItem(id=action.id or _new_id(), name=display_name)
             session.add(entity)
             for key, value in payload.items():
-                if value is not None or key in {"name", "ingredient_id"}:
+                if value is not None or key in {"name", "ingredient_id", "product_id"}:
                     setattr(entity, key, value)
             await session.flush()
             return ActionResult(op=action.op, status="created", id=entity.id, title=entity.name)
 
+        if product is None:
+            payload.pop("product_id", None)
         _patch(entity, payload, action.clear_fields)
         await session.flush()
         return ActionResult(op=action.op, status="updated", id=entity.id, title=entity.name)
 
     async def _remove_stock(self, session: AsyncSession, action: StockRemove) -> ActionResult:
+        if action.barcode and action.barcode.strip():
+            product = await self._product_by_barcode(session, action.barcode)
+            entity = None
+            if product is not None:
+                entity = await session.scalar(
+                    select(StockItem).where(StockItem.product_id == product.id)
+                )
+            if entity is None:
+                raise ValueError("stock item not found")
+            title = entity.name
+            await session.delete(entity)
+            await session.flush()
+            return ActionResult(op=action.op, status="deleted", id=None, title=title)
+
+        if action.ingredient_id or action.ingredient_name:
+            ingredient = await self._resolve_ingredient(
+                session,
+                ingredient_id=action.ingredient_id,
+                ingredient_name=action.ingredient_name,
+                create_if_missing=False,
+            )
+            rows: list[StockItem] = []
+            if ingredient is not None:
+                rows = list(
+                    await session.scalars(
+                        select(StockItem).where(StockItem.ingredient_id == ingredient.id)
+                    )
+                )
+            if not rows and action.ingredient_name:
+                key = normalize_entity_name(action.ingredient_name)
+                rows = list(
+                    await session.scalars(select(StockItem).where(StockItem.name.ilike(key)))
+                )
+            if not rows:
+                raise ValueError("stock item not found")
+            title = ingredient.name if ingredient is not None else rows[0].name
+            for row in rows:
+                await session.delete(row)
+            await session.flush()
+            return ActionResult(op=action.op, status="deleted", id=None, title=title)
+
         entity = await self._find_stock(
             session,
             stock_id=action.id,
-            ingredient_id=action.ingredient_id,
-            ingredient_name=action.ingredient_name,
             name=action.name,
         )
         if entity is None:
             raise ValueError("stock item not found")
-        item_id = entity.id
         title = entity.name
         await session.delete(entity)
         await session.flush()
-        return ActionResult(op=action.op, status="deleted", id=item_id, title=title)
+        return ActionResult(op=action.op, status="deleted", id=None, title=title)
 
     async def _shopping_add(self, session: AsyncSession, action: ShoppingAdd) -> ActionResult:
         name = action.name

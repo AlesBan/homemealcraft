@@ -216,9 +216,13 @@ class StockUpsert(BaseModel):
     id: str | None = None
     ingredient_id: str | None = None
     ingredient_name: str | None = None
+    # Product code from a label or a receipt. Matches the product, then its pantry row.
+    barcode: str | None = None
     name: str | None = None
     amount: float | None = None
     unit: str | None = None
+    # True: add `amount` to the quantity already in the pantry (a new receipt of the same code).
+    add_amount: bool = False
     is_opened: bool | None = None
     expires_on: str | None = None  # YYYY-MM-DD
     comments: str | None = None
@@ -226,8 +230,13 @@ class StockUpsert(BaseModel):
 
     @model_validator(mode="after")
     def require_ref(self) -> StockUpsert:
-        if not self.ingredient_id and not self.ingredient_name and not self.name:
-            raise ValueError("ingredient_id, ingredient_name or name is required")
+        if (
+            not self.ingredient_id
+            and not self.ingredient_name
+            and not self.name
+            and not (self.barcode and self.barcode.strip())
+        ):
+            raise ValueError("ingredient_id, ingredient_name, name or barcode is required")
         return self
 
 
@@ -236,13 +245,20 @@ class StockRemove(BaseModel):
     id: str | None = None
     ingredient_id: str | None = None
     ingredient_name: str | None = None
+    barcode: str | None = None
     name: str | None = None
 
     @model_validator(mode="after")
     def require_target(self) -> StockRemove:
-        if self.id or self.ingredient_id or self.ingredient_name or self.name:
+        if (
+            self.id
+            or self.ingredient_id
+            or self.ingredient_name
+            or self.name
+            or (self.barcode and self.barcode.strip())
+        ):
             return self
-        raise ValueError("id, ingredient_id, ingredient_name or name required")
+        raise ValueError("id, ingredient_id, ingredient_name, name or barcode required")
 
 
 Action = (

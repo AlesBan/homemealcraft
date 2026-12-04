@@ -92,9 +92,13 @@ async def delete_ingredient_row(session: AsyncSession, ingredient: Ingredient) -
 
 
 async def delete_product_row(session: AsyncSession, product: Product) -> None:
-    """Drop the package. Shopping rows and the ingredient type stay."""
+    """Drop the package. Shopping rows, pantry rows and the ingredient type stay."""
     for item in await session.scalars(
         select(ShoppingItem).where(ShoppingItem.product_id == product.id)
+    ):
+        item.product_id = None
+    for item in await session.scalars(
+        select(StockItem).where(StockItem.product_id == product.id)
     ):
         item.product_id = None
     await session.delete(product)
@@ -298,7 +302,10 @@ class CatalogService:
         q: str | None = None,
     ) -> PageResult:
         async with self._session_factory() as session:
-            stmt = select(StockItem).options(selectinload(StockItem.ingredient))
+            stmt = select(StockItem).options(
+                selectinload(StockItem.ingredient),
+                selectinload(StockItem.product).selectinload(Product.ingredient),
+            )
             count_stmt = select(func.count()).select_from(StockItem)
             if q:
                 like = f"%{q.strip()}%"
@@ -317,7 +324,10 @@ class CatalogService:
             return await session.scalar(
                 select(StockItem)
                 .where(StockItem.id == item_id)
-                .options(selectinload(StockItem.ingredient))
+                .options(
+                    selectinload(StockItem.ingredient),
+                    selectinload(StockItem.product).selectinload(Product.ingredient),
+                )
             )
 
     async def stock_ingredient_ids(self) -> set[str]:
@@ -342,11 +352,17 @@ class CatalogService:
             entity: StockItem | None = None
             if ingredient_id:
                 entity = await session.scalar(
-                    select(StockItem).where(StockItem.ingredient_id == ingredient_id)
+                    select(StockItem).where(
+                        StockItem.ingredient_id == ingredient_id,
+                        StockItem.product_id.is_(None),
+                    )
                 )
             if entity is None:
                 entity = await session.scalar(
-                    select(StockItem).where(StockItem.name.ilike(name.strip()))
+                    select(StockItem).where(
+                        StockItem.name.ilike(name.strip()),
+                        StockItem.product_id.is_(None),
+                    )
                 )
             if entity is None:
                 entity = StockItem(name=name.strip(), ingredient_id=ingredient_id)
@@ -372,31 +388,61 @@ class CatalogService:
     async def deduct_stock(
         self, *, ingredient_id: str | None, name: str, amount: float | None, unit: str | None
     ) -> str:
-        """Returns status: depleted|deducted|missing."""
+        """Returns status: depleted|deducted|missing.
+
+        Several packs of one ingredient are drawn in order: opened first, then older.
+        """
         async with self._session_factory() as session:
-            entity: StockItem | None = None
+            rows: list[StockItem] = []
             if ingredient_id:
-                entity = await session.scalar(
-                    select(StockItem).where(StockItem.ingredient_id == ingredient_id)
+                rows = list(
+                    await session.scalars(
+                        select(StockItem)
+                        .where(StockItem.ingredient_id == ingredient_id)
+                        .order_by(StockItem.is_opened.desc(), StockItem.created_at.asc())
+                    )
                 )
-            if entity is None:
-                entity = await session.scalar(
+            if not rows and name:
+                named = await session.scalar(
                     select(StockItem).where(StockItem.name.ilike(name.strip()))
                 )
-            if entity is None:
+                if named is not None:
+                    rows = [named]
+            if not rows:
                 return "missing"
-            if amount is not None and entity.amount is not None:
-                entity.amount = max(0.0, entity.amount - amount)
-                if unit:
-                    entity.unit = unit
-                if entity.amount <= 0:
-                    await session.delete(entity)
-                    await session.commit()
-                    return "depleted"
+            if amount is None:
+                for row in rows:
+                    await session.delete(row)
                 await session.commit()
-                return "deducted"
-            await session.delete(entity)
+                return "depleted"
+            left = amount
+            changed = False
+            survived = False
+            for row in rows:
+                if row.amount is None:
+                    continue
+                changed = True
+                row.amount = row.amount - left
+                left = 0.0
+                if row.amount < 0:
+                    left = -row.amount
+                    row.amount = 0.0
+                if unit:
+                    row.unit = unit
+                if row.amount <= 0:
+                    await session.delete(row)
+                else:
+                    survived = True
+                if left <= 0:
+                    break
+            if not changed:
+                for row in rows:
+                    await session.delete(row)
+                await session.commit()
+                return "depleted"
             await session.commit()
+            if survived and left <= 0:
+                return "deducted"
             return "depleted"
 
     async def set_stock_opened(self, item_id: str, opened: bool) -> bool:
@@ -419,12 +465,15 @@ class CatalogService:
 
     async def remove_stock_by_ingredient(self, ingredient_id: str) -> bool:
         async with self._session_factory() as session:
-            item = await session.scalar(
-                select(StockItem).where(StockItem.ingredient_id == ingredient_id)
+            items = list(
+                await session.scalars(
+                    select(StockItem).where(StockItem.ingredient_id == ingredient_id)
+                )
             )
-            if item is None:
+            if not items:
                 return False
-            await session.delete(item)
+            for item in items:
+                await session.delete(item)
             await session.commit()
             return True
 
@@ -559,31 +608,43 @@ class CatalogService:
                 name = item.name
                 unit = None
                 amount = None
+                product_id = item.product_id
                 if item.product:
+                    product_id = item.product.id
                     if item.product.ingredient_id:
                         ing_id = item.product.ingredient_id
-                    if item.product.ingredient:
-                        name = item.product.ingredient.name
+                    name = item.product.name
                     amount = item.product.weight_g
                     unit = "g" if amount is not None else None
                 elif item.ingredient:
                     name = item.ingredient.name
                     ing_id = item.ingredient.id
                 stock: StockItem | None = None
-                if ing_id:
+                if product_id:
                     stock = await session.scalar(
-                        select(StockItem).where(StockItem.ingredient_id == ing_id)
+                        select(StockItem).where(StockItem.product_id == product_id)
                     )
-                if stock is None:
+                if stock is None and ing_id and not product_id:
+                    stock = await session.scalar(
+                        select(StockItem).where(
+                            StockItem.ingredient_id == ing_id,
+                            StockItem.product_id.is_(None),
+                        )
+                    )
+                if stock is None and not product_id:
                     stock = await session.scalar(
                         select(StockItem).where(StockItem.name.ilike(name))
                     )
                 if stock is None:
-                    stock = StockItem(name=name, ingredient_id=ing_id)
+                    stock = StockItem(
+                        name=name, ingredient_id=ing_id, product_id=product_id
+                    )
                     session.add(stock)
                 else:
                     stock.name = name
-                    if ing_id:
+                    if product_id:
+                        stock.product_id = product_id
+                    if ing_id and (product_id or stock.product_id is None):
                         stock.ingredient_id = ing_id
                 if amount is not None:
                     stock.amount = (stock.amount or 0) + amount

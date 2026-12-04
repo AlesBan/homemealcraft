@@ -180,6 +180,89 @@ def _ensure_dish_categories(connection) -> None:
     )
 
 
+def _unique_index_columns(connection, table: str, column: str) -> bool:
+    if not _table_exists(connection, table):
+        return False
+    for idx in connection.execute(text(f"PRAGMA index_list({table})")).fetchall():
+        if not idx[2]:
+            continue
+        info = connection.execute(text(f"PRAGMA index_info('{idx[1]}')")).fetchall()
+        if [row[2] for row in info] == [column]:
+            return True
+    return False
+
+
+def _ensure_stock_per_product(connection) -> None:
+    """Pantry may hold several packs of one ingredient. A product code owns one row."""
+    if not _table_exists(connection, "stock_items"):
+        return
+    cols = _columns(connection, "stock_items")
+    ingredient_unique = _unique_index_columns(connection, "stock_items", "ingredient_id")
+    if "product_id" in cols and not ingredient_unique:
+        connection.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_stock_items_product_id "
+                "ON stock_items(product_id)"
+            )
+        )
+        return
+
+    connection.execute(
+        text(
+            """
+            CREATE TABLE stock_items_new (
+                id VARCHAR(36) NOT NULL PRIMARY KEY,
+                ingredient_id VARCHAR(36),
+                product_id VARCHAR(36),
+                name VARCHAR(255) NOT NULL,
+                amount FLOAT,
+                unit VARCHAR(16),
+                is_opened BOOLEAN NOT NULL DEFAULT 0,
+                expires_on DATE,
+                comments TEXT,
+                created_at DATETIME,
+                updated_at DATETIME,
+                FOREIGN KEY(ingredient_id) REFERENCES ingredients (id),
+                FOREIGN KEY(product_id) REFERENCES products (id)
+            )
+            """
+        )
+    )
+    product_expr = "product_id" if "product_id" in cols else "NULL"
+    opened_expr = "COALESCE(is_opened, 0)" if "is_opened" in cols else "0"
+    expires_expr = "expires_on" if "expires_on" in cols else "NULL"
+    comments_expr = "comments" if "comments" in cols else "NULL"
+    connection.execute(
+        text(
+            f"""
+            INSERT INTO stock_items_new (
+                id, ingredient_id, product_id, name, amount, unit,
+                is_opened, expires_on, comments, created_at, updated_at
+            )
+            SELECT
+                id, ingredient_id, {product_expr}, name, amount, unit,
+                {opened_expr}, {expires_expr}, {comments_expr}, created_at, updated_at
+            FROM stock_items
+            """
+        )
+    )
+    connection.execute(text("DROP TABLE stock_items"))
+    connection.execute(text("ALTER TABLE stock_items_new RENAME TO stock_items"))
+    connection.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_stock_items_ingredient_id "
+            "ON stock_items (ingredient_id)"
+        )
+    )
+    connection.execute(text("CREATE INDEX IF NOT EXISTS ix_stock_items_name ON stock_items (name)"))
+    connection.execute(
+        text(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_stock_items_product_id "
+            "ON stock_items(product_id)"
+        )
+    )
+
+
 def _ensure_dish_is_prep(connection) -> None:
     cols = _columns(connection, "dishes")
     if not cols:
@@ -225,6 +308,7 @@ def _run_schema_upgrades(connection) -> None:
         ("2026_11_22_stock_shopping_cols", lambda c: _ensure_extra_columns(c)),
         ("2026_11_27_dish_is_prep", lambda c: _ensure_dish_is_prep(c)),
         ("2026_12_03_dish_categories", lambda c: _ensure_dish_categories(c)),
+        ("2026_12_04_stock_product", lambda c: _ensure_stock_per_product(c)),
     ]
     for version, fn in steps:
         if version in applied:

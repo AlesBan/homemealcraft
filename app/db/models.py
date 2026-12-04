@@ -197,7 +197,11 @@ class StockItem(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     ingredient_id: Mapped[str | None] = mapped_column(
-        String(36), ForeignKey("ingredients.id"), nullable=True, unique=True, index=True
+        String(36), ForeignKey("ingredients.id"), nullable=True, index=True
+    )
+    # One pantry row per packaged product. Empty for a generic "мука есть дома" line.
+    product_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("products.id"), nullable=True, unique=True, index=True
     )
     name: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
     amount: Mapped[float | None] = mapped_column(Float, nullable=True)
@@ -211,6 +215,7 @@ class StockItem(Base):
     )
 
     ingredient: Mapped[Ingredient | None] = relationship()
+    product: Mapped[Product | None] = relationship()
 
 
 class ImportEvent(Base):
