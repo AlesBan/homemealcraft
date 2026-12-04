@@ -314,6 +314,8 @@ class ImportPacket(BaseModel):
     schema_version: Literal["1.0"]
     idempotency_key: str
     source: str | None = None
+    # Weekly kitchen list: drop every pantry row, then insert these names.
+    stock_revision: bool = False
     actions: list[Action]
 
     @field_validator("idempotency_key")

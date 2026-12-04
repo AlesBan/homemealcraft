@@ -10,7 +10,7 @@ from uuid import uuid4
 
 log = logging.getLogger("homemealcraft")
 
-from sqlalchemy import select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.domain.catalog import delete_dish_row, delete_ingredient_row, delete_product_row
@@ -211,6 +211,8 @@ class ImportReport:
     idempotency_key: str
     results: list[ActionResult] = field(default_factory=list)
     message: str | None = None
+    stock_revision: bool = False
+    cleared: int = 0
 
     def summary_text(self) -> str:
         if self.status == "already_applied":
@@ -231,7 +233,11 @@ class ImportReport:
             if item.detail == "new_version":
                 rows.append(("created", "Версии рецептов", title))
 
-        lines = ["<b>Готово.</b>"]
+        if self.stock_revision:
+            lines = ["<b>Кладовая записана заново.</b>"]
+            lines.append(f"Снято прежних строк: {self.cleared}.")
+        else:
+            lines = ["<b>Готово.</b>"]
         known = {status for status, _heading in _SECTIONS}
         any_rows = False
         for status, heading in _SECTIONS:
@@ -295,7 +301,10 @@ class ImportEngine:
                 )
 
             results: list[ActionResult] = []
+            cleared = 0
             try:
+                if packet.stock_revision:
+                    cleared = await self._clear_stock_for_revision(session, packet.actions)
                 for action in packet.actions:
                     if isinstance(action, IngredientUpsert):
                         results.append(await self._upsert_ingredient(session, action))
@@ -318,7 +327,10 @@ class ImportEngine:
                     elif isinstance(action, DeliveryUpsert):
                         results.append(await self._upsert_delivery(session, action))
                     elif isinstance(action, StockUpsert):
-                        results.append(await self._upsert_stock(session, action))
+                        if packet.stock_revision:
+                            results.append(await self._insert_revision_stock(session, action))
+                        else:
+                            results.append(await self._upsert_stock(session, action))
                     elif isinstance(action, StockRemove):
                         results.append(await self._remove_stock(session, action))
                     elif isinstance(action, ShoppingAdd):
@@ -334,6 +346,8 @@ class ImportEngine:
                     status="applied",
                     idempotency_key=packet.idempotency_key,
                     results=results,
+                    stock_revision=packet.stock_revision,
+                    cleared=cleared,
                 )
                 event = ImportEvent(
                     idempotency_key=packet.idempotency_key,
@@ -949,6 +963,53 @@ class ImportEngine:
                 select(StockItem).where(StockItem.name.ilike(key))
             )
         return None
+
+    async def _clear_stock_for_revision(
+        self, session: AsyncSession, actions: list[Any]
+    ) -> int:
+        """Drop every pantry row. The packet must be a list of names only."""
+        for action in actions:
+            if not isinstance(action, StockUpsert):
+                raise ValueError("ревизия принимает только строки кладовой")
+            if action.barcode and action.barcode.strip():
+                raise ValueError("ревизия записывает кладовую только по названиям")
+            if not (action.name or "").strip():
+                raise ValueError("в ревизии у каждой строки нужно название")
+        cleared = int(await session.scalar(select(func.count()).select_from(StockItem)) or 0)
+        await session.execute(delete(StockItem))
+        await session.flush()
+        return cleared
+
+    async def _insert_revision_stock(
+        self, session: AsyncSession, action: StockUpsert
+    ) -> ActionResult:
+        """One fresh pantry row. Identity is the spoken name, not a barcode."""
+        name = normalize_entity_name(action.name or "")
+        ingredient = await session.scalar(
+            select(Ingredient).where(Ingredient.name.ilike(name))
+        )
+        expires = None
+        if action.expires_on:
+            from datetime import date as date_cls
+
+            try:
+                expires = date_cls.fromisoformat(action.expires_on.strip())
+            except ValueError as exc:
+                raise ValueError("expires_on must be YYYY-MM-DD") from exc
+        entity = StockItem(
+            id=_new_id(),
+            name=name,
+            ingredient_id=ingredient.id if ingredient else None,
+            product_id=None,
+            amount=action.amount,
+            unit=action.unit,
+            is_opened=bool(action.is_opened),
+            expires_on=expires,
+            comments=action.comments,
+        )
+        session.add(entity)
+        await session.flush()
+        return ActionResult(op=action.op, status="created", id=entity.id, title=entity.name)
 
     async def _upsert_stock(self, session: AsyncSession, action: StockUpsert) -> ActionResult:
         product = await self._product_by_barcode(session, action.barcode)
