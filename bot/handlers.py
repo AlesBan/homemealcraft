@@ -19,6 +19,7 @@ from app.domain.json_extract import extract_json_object
 from app.domain.schemas import ImportPacket
 from app.domain.taxonomy import DISH_MEAL_ORDER, INGREDIENT_CATEGORIES, load_meal_categories
 from bot.filters import IsJsonPayload, IsUnknownText
+from bot.json_paste import paste_buffer
 from bot.keyboards import (
     BTN_DELIVERIES,
     BTN_DISHES,
@@ -760,7 +761,8 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
     await state.clear()
     await message.answer(
         "<b>Домашняя кухня</b>\n\n"
-        "Пришлите JSON текстом или файлом — добавлю в каталог.\n"
+        "JSON из DeepSeek скопируйте и вставьте сюда. "
+        "Если текст разобьётся на несколько сообщений, пришлите их подряд.\n"
         "Кнопки — списки. У блюда: «Проверить состав» → покупки.\n"
         "Правила для ИИ-агента: /rules",
         reply_markup=main_keyboard(),
@@ -792,7 +794,8 @@ async def cmd_help(message: Message, state: FSMContext) -> None:
         "<b>Импорт JSON</b>\n\n"
         "1. /rules — скачайте правила для ИИ-агента\n"
         "2. Вставьте их в system prompt агента\n"
-        "3. Надиктуйте блюдо/заготовку/продукт/доставку → JSON боту\n\n"
+        "3. Скопируйте JSON из DeepSeek и вставьте в этот чат. "
+        "Длинный ответ можно вставить как есть.\n\n"
         "То же имя блюда + состав = новая версия. "
         "У блюда «Проверить состав»: Есть → кладовая, В покупки → список. БЖУ на 100 г.",
         reply_markup=main_keyboard(),
@@ -1710,9 +1713,25 @@ async def on_document(message: Message, import_engine: ImportEngine, bot) -> Non
     await _apply_json_text(message, text, import_engine)
 
 
+def _paste_user_id(message: Message) -> int:
+    if message.from_user:
+        return message.from_user.id
+    return message.chat.id
+
+
+async def _push_json_paste(message: Message, text: str, import_engine: ImportEngine) -> str:
+    async def apply(joined: str) -> None:
+        await _apply_json_text(message, joined, import_engine)
+
+    async def reply(text_out: str) -> None:
+        await message.answer(text_out)
+
+    return await paste_buffer.push(_paste_user_id(message), text, reply, apply)
+
+
 @router.message(IsJsonPayload())
 async def on_text_json(message: Message, import_engine: ImportEngine) -> None:
-    await _apply_json_text(message, message.text or "", import_engine)
+    await _push_json_paste(message, message.text or "", import_engine)
 
 
 @router.message(F.voice | F.audio)
@@ -1723,14 +1742,17 @@ async def on_voice(message: Message) -> None:
         "Бот принимает готовый JSON, а не расшифровку речи.\n"
         "1. /rules — скачайте правила агента\n"
         "2. Надиктуйте агенту (DeepSeek и т.п.)\n"
-        "3. Пришлите сюда JSON текстом или файлом\n\n"
+        "3. Скопируйте JSON и вставьте в этот чат\n\n"
         "Так надёжнее, чем тащить Whisper в бота без отдельного ключа.",
         reply_markup=main_keyboard(),
     )
 
 
 @router.message(IsUnknownText())
-async def on_unknown_text(message: Message) -> None:
+async def on_unknown_text(message: Message, import_engine: ImportEngine) -> None:
+    taken = await _push_json_paste(message, message.text or "", import_engine)
+    if taken != "ignored":
+        return
     log.debug("unknown text user message ignored politely")
     await message.answer(
         "Не похоже на JSON.\n"

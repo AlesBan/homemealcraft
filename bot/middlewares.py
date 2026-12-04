@@ -9,6 +9,7 @@ from aiogram import BaseMiddleware
 from aiogram.types import CallbackQuery, Message, TelegramObject, User
 
 from bot.filters import MENU_BUTTONS
+from bot.json_paste import paste_buffer
 
 log = logging.getLogger("homemealcraft")
 
@@ -83,6 +84,9 @@ class MessageFilterMiddleware(BaseMiddleware):
             return None
 
         if event.text or event.caption:
+            text = event.text or ""
+            if event.from_user and (text in MENU_BUTTONS or text.startswith("/")):
+                paste_buffer.clear(event.from_user.id)
             return await handler(event, data)
 
         if event.document:
